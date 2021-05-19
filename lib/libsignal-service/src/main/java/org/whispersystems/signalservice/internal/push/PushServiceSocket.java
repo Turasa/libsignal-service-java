@@ -25,6 +25,7 @@ import org.signal.storageservice.storage.protos.groups.GroupResponse;
 import org.signal.storageservice.storage.protos.groups.Member;
 import org.whispersystems.signalservice.api.account.AccountAttributes;
 import org.whispersystems.signalservice.api.account.PreKeyCollection;
+import org.whispersystems.signalservice.api.crypto.AttachmentCipherStreamUtil;
 import org.whispersystems.signalservice.api.groupsv2.GroupsV2AuthorizationString;
 import org.whispersystems.signalservice.api.messages.AttachmentTransferProgress;
 import org.whispersystems.signalservice.api.messages.SignalServiceAttachment.ProgressListener;
@@ -80,6 +81,12 @@ import org.whispersystems.signalservice.internal.push.exceptions.GroupTerminated
 import org.whispersystems.signalservice.internal.push.exceptions.MismatchedDevicesException;
 import org.whispersystems.signalservice.internal.push.exceptions.NotInGroupException;
 import org.whispersystems.signalservice.internal.push.exceptions.StaleDevicesException;
+import org.whispersystems.signalservice.internal.crypto.AttachmentDigest;
+import org.whispersystems.signalservice.internal.push.http.CancelationSignal;
+import org.whispersystems.signalservice.internal.push.http.DigestingRequestBody;
+import org.whispersystems.signalservice.internal.push.http.NoCipherOutputStreamFactory;
+import org.whispersystems.signalservice.internal.push.http.OutputStreamFactory;
+import org.whispersystems.signalservice.internal.push.http.StickerCipherOutputStreamFactory;
 import org.whispersystems.signalservice.internal.storage.protos.ReadOperation;
 import org.whispersystems.signalservice.internal.storage.protos.StorageItems;
 import org.whispersystems.signalservice.internal.storage.protos.StorageManifest;
@@ -131,6 +138,7 @@ import okhttp3.Dns;
 import okhttp3.HttpUrl;
 import okhttp3.Interceptor;
 import okhttp3.MediaType;
+import okhttp3.MultipartBody;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
@@ -147,6 +155,7 @@ public class PushServiceSocket implements Closeable {
   private static final String SET_RESTORE_METHOD_PATH   = "/v1/devices/restore_account/%s";
 
   private static final String GROUP_MESSAGE_PATH        = "/v1/messages/multi_recipient?ts=%s&online=%s&urgent=%s&story=%s";
+  private static final String STICKER_UPLOAD_PATH       = "/v1/sticker/pack/form/%d";
 
   private static final String ATTACHMENT_KEY_DOWNLOAD_PATH   = "attachments/%s";
   private static final String ATTACHMENT_ID_DOWNLOAD_PATH    = "attachments/%d";
@@ -501,6 +510,35 @@ public class PushServiceSocket implements Closeable {
     }
   }
 
+  public StickerUploadAttributesResponse getStickerUploadAttributes(int stickerCount) throws NonSuccessfulResponseCodeException, PushNetworkException, MalformedResponseException {
+    String response = makeServiceRequest(String.format(Locale.ROOT, STICKER_UPLOAD_PATH, stickerCount), "GET", null);
+    try {
+      return JsonUtil.fromJson(response, StickerUploadAttributesResponse.class);
+    } catch (IOException e) {
+      Log.w(TAG, e);
+      throw new MalformedResponseException("Unable to parse entity", e);
+    }
+  }
+
+  public void uploadStickerContent(InputStream content, long length, byte[] expandedPackKey, StickerUploadAttributes uploadAttributes)
+      throws NonSuccessfulResponseCodeException, PushNetworkException
+  {
+    uploadToCdn0("",
+                 uploadAttributes.getAcl(),
+                 uploadAttributes.getKey(),
+                 uploadAttributes.getPolicy(),
+                 uploadAttributes.getAlgorithm(),
+                 uploadAttributes.getCredential(),
+                 uploadAttributes.getDate(),
+                 uploadAttributes.getSignature(),
+                 content,
+                 "application/octet-stream",
+                 AttachmentCipherStreamUtil.getCiphertextLength(length),
+                 false,
+                 new StickerCipherOutputStreamFactory(expandedPackKey),
+                 null,
+                 null);
+  }
   private void downloadFromCdn(File destination, int cdnNumber, Map<String, String> headers, String path, long maxSizeBytes, ProgressListener listener)
       throws IOException, MissingConfigurationException
   {
@@ -625,6 +663,63 @@ public class PushServiceSocket implements Closeable {
         throw new NonSuccessfulResponseCodeException(response.code(), "Response: " + response);
       }
     } catch (NonSuccessfulResponseCodeException | PushNetworkException e) {
+      throw e;
+    } catch (IOException e) {
+      throw new PushNetworkException(e);
+    } finally {
+      synchronized (connections) {
+        connections.remove(call);
+      }
+    }
+  }
+
+  private AttachmentDigest uploadToCdn0(String path, String acl, String key, String policy, String algorithm,
+                                        String credential, String date, String signature,
+                                        InputStream data, String contentType, long length, boolean incremental,
+                                        OutputStreamFactory outputStreamFactory, ProgressListener progressListener,
+                                        CancelationSignal cancelationSignal)
+      throws PushNetworkException, NonSuccessfulResponseCodeException
+  {
+    ConnectionHolder connectionHolder = getRandom(getCdnClientsMap().get(0), random);
+    OkHttpClient okHttpClient = connectionHolder.getClient()
+                                                .newBuilder()
+                                                .connectTimeout(soTimeoutMillis, TimeUnit.MILLISECONDS)
+                                                .readTimeout(soTimeoutMillis, TimeUnit.MILLISECONDS)
+                                                .build();
+
+    DigestingRequestBody file = new DigestingRequestBody(data, outputStreamFactory, contentType, length, incremental, progressListener, cancelationSignal, 0);
+
+    RequestBody requestBody = new MultipartBody.Builder()
+                                               .setType(MultipartBody.FORM)
+                                               .addFormDataPart("acl", acl)
+                                               .addFormDataPart("key", key)
+                                               .addFormDataPart("policy", policy)
+                                               .addFormDataPart("Content-Type", contentType)
+                                               .addFormDataPart("x-amz-algorithm", algorithm)
+                                               .addFormDataPart("x-amz-credential", credential)
+                                               .addFormDataPart("x-amz-date", date)
+                                               .addFormDataPart("x-amz-signature", signature)
+                                               .addFormDataPart("file", "file", file)
+                                               .build();
+
+    Request.Builder request = new Request.Builder()
+                                         .url(connectionHolder.getUrl() + "/" + path)
+                                         .post(requestBody);
+
+    if (connectionHolder.getHostHeader().isPresent()) {
+      request.addHeader("Host", connectionHolder.getHostHeader().get());
+    }
+
+    Call call = okHttpClient.newCall(request.build());
+
+    synchronized (connections) {
+      connections.add(call);
+    }
+
+    try (Response response = call.execute()) {
+      if (response.isSuccessful()) return file.getAttachmentDigest();
+      else                         throw new NonSuccessfulResponseCodeException(response.code(), "Response: " + response);
+    } catch (PushNetworkException | NonSuccessfulResponseCodeException e) {
       throw e;
     } catch (IOException e) {
       throw new PushNetworkException(e);
