@@ -17,7 +17,9 @@ import org.signal.network.api.CdnApi
 import org.signal.network.api.CdnApi.UploadError
 import org.signal.network.exceptions.NonSuccessfulResponseCodeException
 import org.signal.network.exceptions.PushNetworkException
+import org.signal.storageservice.storage.protos.groups.AvatarUploadAttributes
 import org.whispersystems.signalservice.api.crypto.AttachmentCipherStreamUtil
+import org.whispersystems.signalservice.api.groupsv2.GroupAvatarUploader
 import org.whispersystems.signalservice.api.messages.AttachmentUploader
 import org.whispersystems.signalservice.api.messages.SignalServiceAttachment
 import org.whispersystems.signalservice.api.messages.SignalServiceAttachmentRemoteId
@@ -49,7 +51,7 @@ class CdnService(
   private val cdnApi: CdnApi,
   private val attachmentApi: AttachmentApi,
   private val uploadChunkSizeBytes: () -> Long? = { null }
-) : AttachmentUploader {
+) : AttachmentUploader, GroupAvatarUploader {
 
   companion object {
     private val TAG = Log.tag(CdnService::class)
@@ -253,6 +255,22 @@ class CdnService(
     }
   }
 
+  /**
+   * Legacy adapter over [CdnApi.uploadGroupAvatar] that throws on failure. Should only be used by java code.
+   */
+  @Throws(IOException::class)
+  override fun uploadGroupAvatarBlocking(formAttributes: AvatarUploadAttributes, avatarCipherText: ByteArray): String {
+    return when (val result = runBlocking { cdnApi.uploadGroupAvatar(formAttributes, avatarCipherText) }) {
+      is RequestResult.Success -> result.result
+      is RequestResult.NonSuccess -> throw result.error.toException()
+      is RequestResult.RetryableNetworkError -> when (val exception = result.networkError) {
+        is PushNetworkException -> throw exception
+        else -> throw PushNetworkException(exception)
+      }
+      is RequestResult.ApplicationError -> throw result.cause.asThrowable()
+    }
+  }
+
   private suspend fun createResumableUploadThen(
     form: AttachmentUploadForm,
     checksumSha256: String?,
@@ -394,16 +412,6 @@ class CdnService(
     )
   }
 
-  private fun UploadError.toException(): IOException {
-    return when (this) {
-      is UploadError.ResumeLocationInvalid -> ResumeLocationInvalidException()
-      is UploadError.InvalidRequest -> NonSuccessfulResponseCodeException(400)
-      is UploadError.TooLarge -> NonSuccessfulResponseCodeException(413)
-      is UploadError.ChecksumMismatch -> NonSuccessfulResponseCodeException(415)
-      is UploadError.RateLimited -> NonSuccessfulResponseCodeException(429)
-    }
-  }
-
   private fun Throwable.asThrowable(): Throwable {
     return when (this) {
       is IOException, is RuntimeException -> this
@@ -444,5 +452,15 @@ class CdnService(
 
     /** An unexpected client-side failure (likely a bug). */
     data class ApplicationError(val throwable: Throwable) : ResumableUploadSpecResult
+  }
+}
+
+internal fun UploadError.toException(): IOException {
+  return when (this) {
+    is UploadError.ResumeLocationInvalid -> ResumeLocationInvalidException()
+    is UploadError.InvalidRequest -> NonSuccessfulResponseCodeException(400)
+    is UploadError.TooLarge -> NonSuccessfulResponseCodeException(413)
+    is UploadError.ChecksumMismatch -> NonSuccessfulResponseCodeException(415)
+    is UploadError.RateLimited -> NonSuccessfulResponseCodeException(429)
   }
 }
