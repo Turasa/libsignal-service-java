@@ -249,6 +249,7 @@ sealed class SignalWebSocket(
     callback: (ChatConnection) -> CompletableFuture<RequestResult<Result, Error>>
   ): RequestResult<Result, Error> {
     return try {
+      restartDelayedDisconnectIfNecessary()
       withTimeout(timeout) {
         getWebSocket().runWithChatConnection(callback).awaitRequest()
       }
